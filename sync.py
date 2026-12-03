@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""sync: refresh Live group tokens ONLY, verify EVERY token, retry hard until live"""
-import json, time, sys, os, re, subprocess, datetime, urllib.request
+"""sync: refresh Live group tokens ONLY, verify EVERY token, retry hard until live
+v2: 改用 curl 子进程做所有网络请求(DNS 挂起时也能硬超时退出), 杜绝 Actions 卡死
+"""
+import json, time, sys, os, re, subprocess, datetime
 
 API_TOKEN = os.environ.get("API_TOKEN", "")
 if not API_TOKEN:
@@ -45,22 +47,25 @@ CHANNELS = [
     {"cid": "31527", "title": "法國時尚"},
 ]
 
-# ---------------- 核心: 带验证的重试 ----------------
+# ---------------- 核心: 带验证的重试 (curl, 硬超时) ----------------
 
-def api_fetch(cid):
-    """调 API 拿 token, 返回 play_url 或 None"""
+def curl_json(cid, timeout=15):
+    """用 curl 调 API 拿 token。超时/失败返回 None, 绝不卡死。"""
+    body = json.dumps({"channel_id": int(cid)}).encode()
+    cmd = ["curl", "-sS", "-m", str(timeout), "-X", "POST", API,
+           "-H", "Authorization: Bearer " + API_TOKEN,
+           "-H", "Content-Type: application/json",
+           "-H", "User-Agent: " + UA,
+           "-H", "Referer: https://www.xhzb.tw/",
+           "-H", "Origin: https://www.xhzb.tw",
+           "-H", "Accept: application/json, text/plain, */*",
+           "-H", "Accept-Language: zh-CN,zh;q=0.9",
+           "--data-binary", "@-"]
     try:
-        req = urllib.request.Request(API, method="POST")
-        req.add_header("Authorization", "Bearer " + API_TOKEN)
-        req.add_header("Content-Type", "application/json")
-        req.add_header("User-Agent", UA)
-        req.add_header("Referer", "https://www.xhzb.tw/")
-        req.add_header("Origin", "https://www.xhzb.tw")
-        req.add_header("Accept", "application/json, text/plain, */*")
-        req.add_header("Accept-Language", "zh-CN,zh;q=0.9")
-        body = json.dumps({"channel_id": int(cid)}).encode()
-        with urllib.request.urlopen(req, body, timeout=12) as r:
-            d = json.loads(r.read().decode("utf-8", "ignore"))
+        p = subprocess.run(cmd, input=body, capture_output=True, timeout=timeout + 5)
+        if p.returncode != 0:
+            return None
+        d = json.loads(p.stdout.decode("utf-8", "ignore"))
         if d.get("code") == 1 and d.get("data") and "route" in d["data"]:
             u = d["data"]["route"].get("play_url")
             if u:
@@ -70,32 +75,30 @@ def api_fetch(cid):
         return None
 
 
-def verify_url(url, timeout=6):
-    """拉 FLV 头验证: 200 且非空即活。返回 (ok, http_code)"""
+def verify_url(url, timeout=8):
+    """curl 拉 FLV 头验证: 200 且非空即活。返回 (ok, http_code)"""
+    cmd = ["curl", "-sS", "-m", str(timeout), "-o", "/dev/null", "-w", "%{http_code}",
+           "-H", "User-Agent: " + UA, "-H", "Referer: https://www.xhzb.tw/", url]
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
-        req.add_header("Referer", "https://www.xhzb.tw/")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            r.read(256)
-            return r.status == 200, r.status
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
+        code = p.stdout.decode().strip()
+        if p.returncode == 0 and code == "200":
+            return True, 200
+        return False, int(code) if code.isdigit() else 0
     except Exception:
         return False, 0
 
 
 def get_live_url(cid, title, old_url=None):
-    """反复重试直到拿到验证通过的活 token。返回 (url, status)"""
-    delays = [2, 4, 8, 16, 30]  # 指数退避
-    for attempt in range(5):
-        u = api_fetch(cid)
+    """重试直到拿到验证通过的活 token (最多2轮, 防卡死)。返回 (url, status)"""
+    for attempt in range(2):
+        u = curl_json(cid)
         if u:
             ok, code = verify_url(u)
             if ok:
                 return u, "api+verified#%d" % (attempt + 1)
-            time.sleep(delays[attempt])
-        else:
-            time.sleep(delays[attempt])
-    # 5 轮 API 全部失败/无效 → 保底: 旧 URL 无论如何都保留 (台不能丢!)
-    # (哪怕旧 URL 已死也占位, 下一轮继续试续; 删台 = 列表消失, 不可接受)
+        time.sleep(2)
+    # 全部失败 → 保底: 旧 URL 保留 (台不能丢)
     if old_url:
         return old_url, "old-kept-even-if-dead"
     return None, "all-failed-no-old"
@@ -126,7 +129,7 @@ def main():
                 keep.append(lines[i])
                 i += 1
 
-    # 2. 刷新 Live 组 (带验证 + 硬重试)
+    # 2. 刷新 Live 组
     ok = []
     fail = []
     for i, e in enumerate(CHANNELS):
@@ -135,9 +138,8 @@ def main():
             ok.append((e["cid"], e["title"], u))
         else:
             fail.append(e["title"])
-        if (i + 1) % 30 == 0 or status == "all-failed":
-            print("...%d/%d ok=%d fail=%d" % (i + 1, len(CHANNELS), len(ok), len(fail)), flush=True)
-        time.sleep(0.3)  # 低频, 防风控
+        print("...%d/%d %s -> %s" % (i + 1, len(CHANNELS), e["title"], status), flush=True)
+        time.sleep(0.3)
 
     # 3. 重组输出
     out = ["#EXTM3U"]
